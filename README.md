@@ -79,3 +79,7 @@ To try it, set `LIMIT=5000` and map one page of a file 20000 times in one proces
   but its configuration, and never prints addresses or contents of memory.
 
 Developed with the help of an AI assistant (Claude). Use it at your own risk.
+
+## License
+
+GPL-2.0
