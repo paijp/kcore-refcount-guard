@@ -58,14 +58,6 @@ func limits(warnAt, limit int64) error {
 	return nil
 }
 
-// pace says how long to wait for the next scan: 20 times shorter once a count is far from normal.
-func pace(max int32, warnAt int64, every time.Duration) time.Duration {
-	if int64(max) >= warnAt/10 {
-		return every / 20
-	}
-	return every
-}
-
 // reports lets each kind of alert through once an hour, however often the count crosses a line.
 type reports [rebootNow + 1]time.Time
 
@@ -378,7 +370,7 @@ func main() {
 		case <-sig:
 			os.Remove(marker)
 			return
-		case <-time.After(pace(max, warnAt, every)):
+		case <-time.After(every):
 		}
 		max, min, _, err = s.scan()
 		if err != nil {

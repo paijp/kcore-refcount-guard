@@ -11,7 +11,6 @@ the machine before one overflows. By default it only reports (`MODE=watch`).
 - **v0.2.0** (2026-12-31)
   - `LIMIT` is 100 million by default, was 1000 million. **After an update set it
     yourself**: `make set LIMIT=100000000`. The settings are kept as they are.
-  - Scans 20 times as often once a count passes a tenth of `WARN`.
   - Goes on watching while it saves to disk, and reboots at once if the count is
     still rising fast.
   - A part that cannot be read, or nothing but zeros, is an error now, not a 0.

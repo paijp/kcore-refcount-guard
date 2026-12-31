@@ -22,15 +22,6 @@ func TestLimits(t *testing.T) {
 	}
 }
 
-func TestPace(t *testing.T) {
-	if d := pace(3000, 10_000_000, time.Second); d != time.Second {
-		t.Error(d)
-	}
-	if d := pace(1_000_000, 10_000_000, time.Second); d != 50*time.Millisecond {
-		t.Error(d)
-	}
-}
-
 func TestReports(t *testing.T) {
 	var r reports
 	now, n := time.Now(), 0
