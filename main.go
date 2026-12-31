@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -47,6 +48,41 @@ func decide(max, min int32, warnAt, limit int64) action {
 		return warn
 	}
 	return nothing
+}
+
+// limits checks the two thresholds: a limit that can never be reached would be a silent blind spot.
+func limits(warnAt, limit int64) error {
+	if warnAt < 10 || warnAt >= limit || limit > math.MaxInt32 {
+		return fmt.Errorf("need 10 <= WARN < LIMIT <= %d, not %d and %d", math.MaxInt32, warnAt, limit)
+	}
+	return nil
+}
+
+// pace says how long to wait for the next scan: 20 times shorter once a count is far from normal.
+func pace(max int32, warnAt int64, every time.Duration) time.Duration {
+	if int64(max) >= warnAt/10 {
+		return every / 20
+	}
+	return every
+}
+
+// reports lets each kind of alert through once an hour, however often the count crosses a line.
+type reports [rebootNow + 1]time.Time
+
+func (r *reports) due(a action, now time.Time) bool {
+	if a == nothing || !r[a].IsZero() && now.Sub(r[a]) < time.Hour {
+		return false
+	}
+	r[a] = now
+	return true
+}
+
+// readFull fills b or fails: what was not read must not be judged.
+func readFull(f io.ReaderAt, b []byte, off int64) error {
+	if n, err := f.ReadAt(b, off); n != len(b) {
+		return fmt.Errorf("read %d of %d bytes: %v", n, len(b), err)
+	}
+	return nil
 }
 
 // structPage returns the size of struct page and the offset of _refcount from the kernel's BTF.
@@ -163,7 +199,7 @@ func newScanner() (*scanner, error) {
 		return nil, err
 	}
 	var q [8]byte
-	if _, err = s.f.ReadAt(q[:], o); err != nil {
+	if err = readFull(s.f, q[:], o); err != nil {
 		return nil, err
 	}
 	s.base = binary.LittleEndian.Uint64(q[:])
@@ -182,6 +218,8 @@ func newScanner() (*scanner, error) {
 }
 
 // scan reads every struct page. A part that cannot be read is an error: it would be a blind spot.
+// The kernel gives zeros instead of an error for memory that it cannot read, and in a running
+// system some pages are always in use, so nothing but zeros is an error too.
 func (s *scanner) scan() (max, min int32, pages uint64, err error) {
 	per := uint64(len(s.bytes)) / uint64(s.size)
 	for _, r := range s.ram {
@@ -195,7 +233,7 @@ func (s *scanner) scan() (max, min int32, pages uint64, err error) {
 			if e != nil {
 				return 0, 0, 0, e
 			}
-			if _, e = s.f.ReadAt(s.bytes[:n], o); e != nil && e != io.EOF {
+			if e = readFull(s.f, s.bytes[:n], o); e != nil {
 				return 0, 0, 0, e
 			}
 			a, b := scanBuf(s.buf[:n/4], s.size, s.off)
@@ -208,6 +246,9 @@ func (s *scanner) scan() (max, min int32, pages uint64, err error) {
 			pages += m
 			p += m
 		}
+	}
+	if max == 0 && min == 0 {
+		err = errors.New("every count reads as 0")
 	}
 	return
 }
@@ -250,6 +291,18 @@ func mail(text string) {
 	}
 }
 
+// saving waits until done, but not longer than most, and not while the count goes on rising.
+func saving(done <-chan struct{}, most time.Duration, safe func() bool) {
+	end := time.Now().Add(most)
+	for time.Now().Before(end) && safe() {
+		select {
+		case <-done:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 func kmsg(text string) {
 	if f, err := os.OpenFile("/dev/kmsg", os.O_WRONLY, 0); err == nil {
 		fmt.Fprintf(f, "<0>kcore-refcount-guard: %s\n", text)
@@ -259,7 +312,7 @@ func kmsg(text string) {
 
 func main() {
 	block := os.Getenv("MODE") == "reboot"
-	warnAt, limit := num("WARN", 10_000_000), num("LIMIT", 1_000_000_000)
+	warnAt, limit := num("WARN", 10_000_000), num("LIMIT", 100_000_000)
 	every := time.Duration(num("INTERVAL_MS", 1000)) * time.Millisecond
 	state := os.Getenv("STATE_DIRECTORY")
 	if state == "" {
@@ -271,6 +324,9 @@ func main() {
 		mail(text)
 		os.Remove(marker)
 		os.Exit(status)
+	}
+	if err := limits(warnAt, limit); err != nil {
+		stop(unsupported, "NOT WATCHING: "+err.Error())
 	}
 	s, err := newScanner()
 	if err != nil {
@@ -315,15 +371,14 @@ func main() {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	fmt.Printf("watching %d pages every %v, largest count %d, warn at %d, limit %d, reboot=%v\n", pages, every, max, warnAt, limit, block)
 
-	var last action
-	var lastMail time.Time
+	var told reports
 	fails := 0
 	for {
 		select {
 		case <-sig:
 			os.Remove(marker)
 			return
-		case <-time.After(every):
+		case <-time.After(pace(max, warnAt, every)):
 		}
 		max, min, _, err = s.scan()
 		if err != nil {
@@ -347,13 +402,13 @@ func main() {
 		text := fmt.Sprintf("a page has the reference count %d (smallest %d)", max, min)
 		if a >= reboot && block {
 			kmsg(text + ", rebooting")
-			if a == reboot { // nothing is broken yet, so leave a note and save what is in memory; 3 seconds at most
+			if a == reboot { // nothing is broken yet, so leave a note and save what is in memory
 				done := make(chan struct{})
 				go func() { mark(text); syscall.Sync(); close(done) }()
-				select {
-				case <-done:
-				case <-time.After(3 * time.Second):
-				}
+				saving(done, 3*time.Second, func() bool { // still far from the overflow?
+					m, n, _, err := s.scan()
+					return err == nil && n >= 0 && int64(m) < limit+(math.MaxInt32-limit)/4
+				})
 			}
 			for { // at once, without writing what is in memory to the disk
 				os.WriteFile("/proc/sysrq-trigger", []byte("b"), 0)
@@ -361,14 +416,12 @@ func main() {
 				time.Sleep(time.Second)
 			}
 		}
-		if a > last || a != nothing && time.Since(lastMail) > time.Hour {
-			lastMail = time.Now()
+		if told.due(a, time.Now()) {
 			if a >= reboot {
 				text += "; would reboot if MODE=reboot"
 			}
 			fmt.Println("ALERT", text)
 			go mail(text)
 		}
-		last = a
 	}
 }

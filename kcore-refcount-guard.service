@@ -12,6 +12,7 @@ RestartSec=30
 # 78: this kernel cannot be watched, trying again does not help
 RestartPreventExitStatus=78
 OOMScoreAdjust=-1000
+Nice=-10
 # SYS_RAWIO: /proc/kcore. SYSLOG, SYS_ADMIN: addresses in /proc/kallsyms and /proc/iomem.
 CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYSLOG CAP_SYS_ADMIN
 # No NoNewPrivileges=, sendmail needs its setgid helper.
